@@ -99,6 +99,51 @@ def actualizar_revision(db, lote, estudiante, revisado, observacion=""):
             db.execute("DELETE FROM notas_revision WHERE lote=? AND estudiante=?", (lote, estudiante))
 
 
+COLOR_PRIORIDAD = {"Alta": "F8B4B4", "Media": "FDD9A8", "Baja": "FFF3B0"}
+
+
+def lista_excel(tabla, perfil, curso):
+    """Arma un Excel ordenado: prioridad con color, probabilidad en % y fechas legibles."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    libro = Workbook()
+    hoja = libro.active
+    hoja.title = "Alertas"
+    hoja.append([f"Estudiantes con alerta · {perfil} · {curso}"])
+    hoja["A1"].font = Font(bold=True, size=13)
+    hoja.append(["Generado el " + datetime.now(CHILE).strftime("%d/%m/%Y %H:%M")
+                 + " · La alerta no es un diagnóstico; requiere revisión docente."])
+    hoja["A2"].font = Font(italic=True, color="666666")
+    encabezado = ["Estudiante", "Curso", "Prioridad", "Probabilidad estimada", "Estado",
+                  "Observación", "Revisado el"]
+    hoja.append([])
+    hoja.append(encabezado)
+    for celda in hoja[4]:
+        celda.font = Font(bold=True, color="FFFFFF")
+        celda.fill = PatternFill("solid", fgColor="1F3A5F")
+        celda.alignment = Alignment(horizontal="center", vertical="center")
+    for est, curso_est, prio, prob, estado, obs, fecha in tabla.itertuples(index=False, name=None):
+        nivel = str(prio).split()[-1]
+        hoja.append([est, curso_est, nivel, float(prob) / 100, estado, obs or "", fecha or ""])
+        actual = hoja.max_row
+        hoja.cell(actual, 3).fill = PatternFill("solid", fgColor=COLOR_PRIORIDAD.get(nivel, "FFFFFF"))
+        hoja.cell(actual, 3).font = Font(bold=True)
+        hoja.cell(actual, 4).number_format = "0.0%"
+        for col in (2, 3, 4, 5, 7):
+            hoja.cell(actual, col).alignment = Alignment(horizontal="center")
+        hoja.cell(actual, 6).alignment = Alignment(wrap_text=True, vertical="top")
+        if estado == "Revisado":
+            hoja.cell(actual, 5).font = Font(color="2E7D32", bold=True)
+    for letra, ancho in zip("ABCDEFG", [13, 12, 11, 20, 12, 45, 18]):
+        hoja.column_dimensions[letra].width = ancho
+    hoja.freeze_panes = "A5"
+    hoja.auto_filter.ref = f"A4:G{hoja.max_row}"
+    salida = BytesIO()
+    libro.save(salida)
+    return salida.getvalue()
+
+
 def guia_rapida(st):
     with st.expander("📖 Guía rápida para docentes (1 minuto)"):
         st.markdown(
@@ -202,11 +247,17 @@ def mostrar_cursos(st, db, contenido, perfil):
                      column_config={"Probabilidad": st.column_config.ProgressColumn(
                          "Probabilidad estimada", min_value=0, max_value=100, format="%.1f%%")},
                      hide_index=True, use_container_width=True)
-        st.download_button(
-            "⬇️ Descargar lista (CSV para Excel)",
-            tabla[columnas].to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig"),
-            file_name=f"alertas_{perfil.replace(' ', '_')}_{filtro.lower()}.csv",
-            mime="text/csv")
+        nombre = f"alertas_{perfil.replace(' ', '_')}_{filtro.lower()}"
+        try:
+            st.download_button(
+                "⬇️ Descargar lista (Excel)", lista_excel(tabla[columnas], perfil, curso),
+                file_name=nombre + ".xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        except ImportError:
+            st.download_button(
+                "⬇️ Descargar lista (CSV)",
+                tabla[columnas].to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig"),
+                file_name=nombre + ".csv", mime="text/csv")
         estudiante = st.selectbox("Estudiante para actualizar", tabla.Estudiante.tolist())
         marcar = estudiante not in revisados
         observacion = ""
