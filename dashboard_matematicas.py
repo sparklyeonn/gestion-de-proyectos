@@ -1,6 +1,8 @@
 """Ejecutar con python -m streamlit run dashboard_matematicas.py"""
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from io import BytesIO
 import hashlib
 import sqlite3
@@ -38,6 +40,16 @@ def leer_lote(archivo):
 BASE = Path(__file__).resolve().parent
 PERFILES = {"Docente A": [9, 10], "Docente B": [11, 12]}
 NIVELES = {9: "1.º medio", 10: "2.º medio", 11: "3.º medio", 12: "4.º medio"}
+CHILE = ZoneInfo("America/Santiago")
+
+
+def prioridad(probabilidad):
+    """Traduce la probabilidad en una prioridad de revisión fácil de leer."""
+    if probabilidad >= 0.50:
+        return "🔴 Alta"
+    if probabilidad >= 0.30:
+        return "🟠 Media"
+    return "🟡 Baja"
 
 
 def iniciar_base(db):
@@ -46,6 +58,10 @@ def iniciar_base(db):
             id INTEGER PRIMARY KEY CHECK(id = 1), contenido BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS revisiones (
             lote TEXT NOT NULL, estudiante TEXT NOT NULL,
+            PRIMARY KEY(lote, estudiante));
+        CREATE TABLE IF NOT EXISTS notas_revision (
+            lote TEXT NOT NULL, estudiante TEXT NOT NULL,
+            observacion TEXT, fecha TEXT NOT NULL,
             PRIMARY KEY(lote, estudiante));
     """)
 
@@ -71,12 +87,29 @@ def mis_cursos(datos, perfil):
     return vista
 
 
-def actualizar_revision(db, lote, estudiante, revisado):
+def actualizar_revision(db, lote, estudiante, revisado, observacion=""):
     with db:
         if revisado:
+            fecha = datetime.now(CHILE).strftime("%d/%m/%Y %H:%M")
             db.execute("INSERT OR IGNORE INTO revisiones VALUES (?, ?)", (lote, estudiante))
+            db.execute("INSERT OR REPLACE INTO notas_revision VALUES (?, ?, ?, ?)",
+                       (lote, estudiante, observacion.strip(), fecha))
         else:
             db.execute("DELETE FROM revisiones WHERE lote=? AND estudiante=?", (lote, estudiante))
+            db.execute("DELETE FROM notas_revision WHERE lote=? AND estudiante=?", (lote, estudiante))
+
+
+def guia_rapida(st):
+    with st.expander("📖 Guía rápida para docentes (1 minuto)"):
+        st.markdown(
+            "1. **Elige tu curso** en la lista desplegable.\n"
+            "2. Revisa primero a los estudiantes con prioridad **🔴 Alta** "
+            "(probabilidad estimada de 50 % o más), luego **🟠 Media** (30 % a 49 %) "
+            "y **🟡 Baja** (14 % a 29 %).\n"
+            "3. Cuando revises un caso, selecciónalo, escribe una **observación breve** "
+            "y pulsa **Marcar como revisado**.\n"
+            "4. Usa **Descargar lista** para llevar los casos a una reunión con UTP.\n\n"
+            "La alerta **no es un diagnóstico**: es una señal para mirar el caso con más atención.")
 
 
 def administrar(st, db):
@@ -135,35 +168,61 @@ def mostrar_cursos(st, db, contenido, perfil):
                        " (hora de Chile)")
     revisados = {fila[0] for fila in db.execute(
         "SELECT estudiante FROM revisiones WHERE lote=?", (lote,))}
+    notas = {fila[0]: (fila[1] or "", fila[2]) for fila in db.execute(
+        "SELECT estudiante, observacion, fecha FROM notas_revision WHERE lote=?", (lote,))}
     alertas = vista.loc[vista.Alerta.eq(1)].sort_values(PROB, ascending=False).copy()
     alertas["Estado"] = alertas.ID_Caso.isin(revisados).map({True: "Revisado", False: "Pendiente"})
-    a, b, c = st.columns(3)
+    alertas["Prioridad"] = alertas[PROB].map(prioridad)
+    alertas["Observación"] = alertas.ID_Caso.map(lambda i: notas.get(i, ("", ""))[0])
+    alertas["Revisado el"] = alertas.ID_Caso.map(lambda i: notas.get(i, ("", ""))[1])
+    guia_rapida(st)
+    a, b, c, d = st.columns(4)
     a.metric("Estudiantes evaluados", len(vista))
     b.metric("Con alerta", len(alertas), help=f"{100*len(alertas)/len(vista):.1f}% del grupo")
-    c.metric("Pendientes de revisión", int(alertas.Estado.eq("Pendiente").sum()))
+    c.metric("Prioridad alta pendiente",
+             int((alertas.Prioridad.eq("🔴 Alta") & alertas.Estado.eq("Pendiente")).sum()),
+             help="Casos con probabilidad estimada de 50 % o más que aún no se revisan.")
+    d.metric("Pendientes de revisión", int(alertas.Estado.eq("Pendiente").sum()))
     mostrar_resumen(st, vista, curso, alertas)
     st.subheader("Estudiantes para revisar")
     st.caption("Revisa primero los casos con mayor probabilidad estimada de bajo puntaje.")
     filtro = st.radio("Estado de revisión", ["Pendiente", "Revisado", "Todos"], horizontal=True)
+    buscar = st.text_input("Buscar estudiante por código", placeholder="Ejemplo: EST-0001")
     tabla = alertas if filtro == "Todos" else alertas.loc[alertas.Estado.eq(filtro)]
+    if buscar.strip():
+        tabla = tabla.loc[tabla.ID_Caso.str.contains(buscar.strip(), case=False, regex=False)]
     if tabla.empty:
         st.info("No hay estudiantes con alerta para esta selección.")
     else:
         tabla = tabla.assign(Probabilidad=(tabla[PROB] * 100).round(1)).rename(
             columns={"ID_Caso": "Estudiante", "Curso docente": "Curso"})
-        st.dataframe(tabla[["Estudiante", "Curso", "Probabilidad", "Estado"]],
+        columnas = ["Estudiante", "Curso", "Prioridad", "Probabilidad", "Estado",
+                    "Observación", "Revisado el"]
+        st.dataframe(tabla[columnas],
                      column_config={"Probabilidad": st.column_config.ProgressColumn(
                          "Probabilidad estimada", min_value=0, max_value=100, format="%.1f%%")},
                      hide_index=True, use_container_width=True)
+        st.download_button(
+            "⬇️ Descargar lista (CSV para Excel)",
+            tabla[columnas].to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig"),
+            file_name=f"alertas_{perfil.replace(' ', '_')}_{filtro.lower()}.csv",
+            mime="text/csv")
         estudiante = st.selectbox("Estudiante para actualizar", tabla.Estudiante.tolist())
         marcar = estudiante not in revisados
+        observacion = ""
+        if marcar:
+            observacion = st.text_area(
+                "Observación breve (opcional)", max_chars=300, key=f"obs_{lote}_{estudiante}",
+                placeholder="Ejemplo: Conversé con el estudiante; se deriva a reforzamiento.")
         if st.button("Marcar como revisado" if marcar else "Volver a pendiente", type="primary"):
-            actualizar_revision(db, lote, estudiante, marcar)
+            actualizar_revision(db, lote, estudiante, marcar, observacion)
             st.rerun()
     with st.expander("Cómo se genera la alerta"):
         st.write("El modelo HistGradientBoosting marca para revisión las probabilidades "
                  "iguales o superiores al 14 % de obtener menos de 60 puntos sobre 100. "
-                 "El docente contrasta la señal con los antecedentes del estudiante.")
+                 "El docente contrasta la señal con los antecedentes del estudiante. "
+                 "La prioridad solo ordena la revisión: Alta desde 50 %, Media entre "
+                 "30 % y 49 % y Baja entre 14 % y 29 %.")
 
 
 def main():
